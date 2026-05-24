@@ -1,0 +1,821 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>2D Arena — Prototype 5 & 6</title>
+  <style>
+    *,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
+    body{background:#0a0a0f;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;overflow:hidden;font-family:'Segoe UI','Consolas',monospace;color:#e0e0e0}
+    canvas{display:block;width:min(96vw,1280px);height:auto;border:2px solid #1a1a2e;border-radius:4px;background:#10101a;box-shadow:0 0 30px rgba(80,120,255,.08),0 0 80px rgba(80,120,255,.04)}
+    #controls{margin-top:14px;font-size:12px;color:#555;text-align:center;line-height:1.6;letter-spacing:.3px}
+    #controls kbd{background:#1a1a2e;padding:2px 6px;border-radius:3px;border:1px solid #2a2a4e;font-size:11px;color:#8888aa}
+  </style>
+</head>
+<body>
+<canvas id="gameCanvas" width="1280" height="720"></canvas>
+<div id="controls">
+  <kbd>←</kbd> <kbd>→</kbd> Move &nbsp;|&nbsp;
+  <kbd>↑</kbd> Jump &nbsp;|&nbsp;
+  <kbd>↑</kbd> near wall Wall Jump &nbsp;|&nbsp;
+  <kbd>Space</kbd> Shoot &nbsp;|&nbsp;
+  <kbd>E</kbd> Toggle Weapon &nbsp;|&nbsp;
+  <kbd>P</kbd> Pause
+</div>
+<script>
+/* ── CONSTANTS ────────────────────────────────────────── */
+const CANVAS = document.getElementById('gameCanvas');
+const CTX = CANVAS.getContext('2d');
+const W = CANVAS.width, H = CANVAS.height;
+const GRAVITY = 1400;
+const FLOOR_Y = H - 40;
+const PLAYER_SPEED = 260;
+const JUMP_VEL = -640;
+const WALL_JUMP_X = 360;
+const WALL_JUMP_Y = -720;
+const ENEMY_JUMP_VEL = -520;
+const PROJ_POOL_SIZE = 96;
+const LAYER_Y = [FLOOR_Y, FLOOR_Y - 140, FLOOR_Y - 300, FLOOR_Y - 460];
+
+/* ── PLATFORMS (one-way: land on top, pass through below) ── */
+const platforms = [
+  // Layer 1
+  { x: 70,   y: LAYER_Y[1], w: 250, h: 14 },
+  { x: 430,  y: LAYER_Y[1], w: 260, h: 14 },
+  { x: 870,  y: LAYER_Y[1], w: 260, h: 14 },
+  // Layer 2
+  { x: 190,  y: LAYER_Y[2], w: 230, h: 14 },
+  { x: 555,  y: LAYER_Y[2], w: 270, h: 14 },
+  { x: 990,  y: LAYER_Y[2], w: 210, h: 14 },
+  // Layer 3
+  { x: 300,  y: LAYER_Y[3], w: 240, h: 14 },
+  { x: 745,  y: LAYER_Y[3], w: 240, h: 14 },
+];
+
+const PLATFORM_LAYERS = [
+  [],
+  [platforms[0],platforms[1],platforms[2]],
+  [platforms[3],platforms[4],platforms[5]],
+  [platforms[6],platforms[7]],
+];
+const ENEMY_FOV = 250;
+const ENEMY_CLIMB_JUMP_VEL = -740;
+const ENEMY_ALERT_SPEED_MULT = 1.45;
+const ENEMY_ALERT_JUMP_MULT = 1.08;
+
+/* ── INPUT ────────────────────────────────────────────── */
+const Input = {
+  _k:{}, _jp:{},
+  init(){
+    window.addEventListener('keydown', e=>{
+      if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(e.code)) e.preventDefault();
+      if(!this._k[e.code])this._jp[e.code]=true;this._k[e.code]=true;
+    });
+    window.addEventListener('keyup', e=>{this._k[e.code]=false;});
+  },
+  held(c){return !!this._k[c]},
+  justPressed(c){return !!this._jp[c]},
+  flush(){this._jp={}}
+};
+
+/* ── AABB ─────────────────────────────────────────────── */
+function aabb(a,b){return a.x<b.x+b.w&&a.x+a.w>b.x&&a.y<b.y+b.h&&a.y+a.h>b.y}
+
+/* ── LINE-SEG vs RECT (Liang-Barsky) for LOS ─────────── */
+function lineHitsRect(x1,y1,x2,y2,rx,ry,rw,rh){
+  const dx=x2-x1, dy=y2-y1;
+  const p=[-dx,dx,-dy,dy], q=[x1-rx,rx+rw-x1,y1-ry,ry+rh-y1];
+  let tmin=0, tmax=1;
+  for(let i=0;i<4;i++){
+    if(p[i]===0){if(q[i]<0)return false;}
+    else{const t=q[i]/p[i];if(p[i]<0)tmin=Math.max(tmin,t);else tmax=Math.min(tmax,t);if(tmin>tmax)return false;}
+  }
+  return true;
+}
+
+function expandedPlatformRect(p,pad=8){
+  return {x:p.x-pad,y:p.y-pad,w:p.w+pad*2,h:p.h+pad*2};
+}
+
+/** Check if any platform blocks line of sight between two entities */
+function hasLOS(a,b){
+  const ax=a.x+a.w/2, ay=a.y+a.h/2, bx=b.x+b.w/2, by=b.y+b.h/2;
+  for(const p of platforms){
+    const r=expandedPlatformRect(p,8);
+    if(lineHitsRect(ax,ay,bx,by,r.x,r.y,r.w,r.h)) return false;
+  }
+  return true;
+}
+
+function hasRadialLOS(enemy,target){
+  const ex=enemy.x+enemy.w/2;
+  const ey=enemy.y+enemy.h/2;
+  const tx=target.x+target.w/2;
+  const ty=target.y+target.h/2;
+  return Math.hypot(tx-ex,ty-ey)<=enemy.fov && hasLOS(enemy,target);
+}
+
+/* ── PROJECTILE POOL ──────────────────────────────────── */
+const ProjectilePool = {
+  _pool:[],
+  init(n){this._pool.length=0;for(let i=0;i<n;i++)this._pool.push(this._mk())},
+  _mk(){return{active:false,x:0,y:0,w:0,h:0,vx:0,vy:0,damage:0,type:0,color:'',owner:'player'}},
+  acquire(x,y,w,h,vx,vy,dmg,type,color,owner='player'){
+    for(const p of this._pool)if(!p.active){p.active=true;p.x=x;p.y=y;p.w=w;p.h=h;p.vx=vx;p.vy=vy;p.damage=dmg;p.type=type;p.color=color;p.owner=owner;return p}
+    const p=this._mk();Object.assign(p,{active:true,x,y,w,h,vx,vy,damage:dmg,type,color,owner});this._pool.push(p);return p;
+  },
+  release(p){p.active=false},
+  forEach(fn){for(const p of this._pool)if(p.active)fn(p)}
+};
+
+/* ── DAMAGE SYSTEM ────────────────────────────────────── */
+const DamageSystem = {
+  _ft:[],
+  applyDamage(enemy,proj,arr){
+    enemy.hp-=proj.damage;
+    this._ft.push({text:`-${proj.damage}`,x:enemy.x+enemy.w/2,y:enemy.y-6,life:1,big:proj.type===2});
+    if(enemy.hp>0 && proj.owner==='player') alertEnemyFromDamage(enemy);
+    if(enemy.hp<=0){const i=arr.indexOf(enemy);if(i!==-1)arr.splice(i,1)}
+  },
+  update(dt){for(let i=this._ft.length-1;i>=0;i--){const f=this._ft[i];f.y-=50*dt;f.life-=dt;if(f.life<=0)this._ft.splice(i,1)}},
+  render(ctx){
+    for(const f of this._ft){
+      ctx.save();ctx.globalAlpha=Math.max(0,f.life);
+      ctx.fillStyle=f.big?'#60b0ff':'#ccc';
+      ctx.font=f.big?'bold 20px Consolas,monospace':'14px Consolas,monospace';
+      ctx.textAlign='center';ctx.fillText(f.text,f.x,f.y);ctx.restore();
+    }
+  }
+};
+
+function damagePlayer(amount){
+  if(player.hp<=0) return;
+  player.hp=Math.max(0,player.hp-amount);
+  player.hitFlash=0.35;
+  DamageSystem._ft.push({text:`-${amount}`,x:player.x+player.w/2,y:player.y-8,life:.8,big:false});
+}
+
+function alertEnemyFromDamage(enemy){
+  const px=player.x+player.w/2;
+  const py=player.y+player.h/2;
+  enemy.facingRight=px>enemy.x+enemy.w/2;
+  enemy.lastSeenX=px;
+  enemy.lastSeenY=py;
+  enemy.chaseMemory=1.4;
+  enemy.alertFovBoost=clamp((enemy.alertFovBoost||0)+90,0,240);
+  enemy.aiMode='chase';
+  enemy.attackCooldown=Math.min(enemy.attackCooldown,0.01);
+}
+
+/* ── ENTITY PHYSICS (shared by player & enemies) ──────── */
+function applyGravityAndPlatforms(e, dt, opts={}){
+  const prevBottom = e.y + e.h;
+  e.vy += GRAVITY * dt;
+  e.y  += e.vy * dt;
+  e.onGround = false;
+  // Floor
+  if(e.y + e.h >= FLOOR_Y){e.y=FLOOR_Y-e.h;e.vy=0;e.onGround=true;return}
+  // One-way platforms (only when falling)
+  if(e.vy >= 0 && !opts.ignorePlatforms){
+    for(const p of platforms){
+      if(e.x+e.w > p.x && e.x < p.x+p.w && prevBottom <= p.y && e.y+e.h >= p.y){
+        e.y=p.y-e.h;e.vy=0;e.onGround=true;return;
+      }
+    }
+  }
+}
+
+function resolveEnemyPlatformSides(e, prevX){
+  for(const p of platforms){
+    const verticalOverlap=e.y+e.h>p.y+1 && e.y<p.y+p.h-1;
+    if(!verticalOverlap) continue;
+    if(prevX+e.w<=p.x && e.x+e.w>p.x){
+      e.x=p.x-e.w;
+      e.vx=0;
+      e.patrolDir=-1;
+      e.facingRight=false;
+    }else if(prevX>=p.x+p.w && e.x<p.x+p.w){
+      e.x=p.x+p.w;
+      e.vx=0;
+      e.patrolDir=1;
+      e.facingRight=true;
+    }
+  }
+}
+
+function applyEnemySolidPlatforms(e, dt){
+  const prevTop=e.y, prevBottom=e.y+e.h;
+  e.vy += GRAVITY * dt;
+  e.y  += e.vy * dt;
+  e.onGround = false;
+  if(e.y + e.h >= FLOOR_Y){e.y=FLOOR_Y-e.h;e.vy=0;e.onGround=true;return}
+  for(const p of platforms){
+    if(e.x+e.w <= p.x || e.x >= p.x+p.w) continue;
+    const nowTop=e.y, nowBottom=e.y+e.h;
+    if(e.vy>=0 && prevBottom<=p.y && nowBottom>=p.y){
+      e.y=p.y-e.h;e.vy=0;e.onGround=true;return;
+    }
+    if(e.vy<0 && prevTop>=p.y+p.h && nowTop<=p.y+p.h){
+      e.y=p.y+p.h;e.vy=0;return;
+    }
+  }
+}
+
+function resolvePlayerPlatformSides(p, prevX){
+  p.wallSide=0;
+  for(const pl of platforms){
+    const verticalOverlap=p.y+p.h>pl.y+2 && p.y<pl.y+pl.h-2;
+    if(!verticalOverlap) continue;
+    if(prevX+p.w<=pl.x && p.x+p.w>pl.x){
+      p.x=pl.x-p.w;
+      p.wallSide=1;
+      p.wallKickTimer=0;
+    }else if(prevX>=pl.x+pl.w && p.x<pl.x+pl.w){
+      p.x=pl.x+pl.w;
+      p.wallSide=-1;
+      p.wallKickTimer=0;
+    }else if(Math.abs((p.x+p.w)-pl.x)<2){
+      p.wallSide=1;
+    }else if(Math.abs(p.x-(pl.x+pl.w))<2){
+      p.wallSide=-1;
+    }
+  }
+}
+
+function applyPlayerSolidPlatforms(p, dt){
+  const prevTop=p.y, prevBottom=p.y+p.h;
+  p.vy += GRAVITY * dt;
+  p.y  += p.vy * dt;
+  p.onGround = false;
+  if(p.y + p.h >= FLOOR_Y){p.y=FLOOR_Y-p.h;p.vy=0;p.onGround=true;return}
+  for(const pl of platforms){
+    if(p.x+p.w <= pl.x || p.x >= pl.x+pl.w) continue;
+    const nowTop=p.y, nowBottom=p.y+p.h;
+    if(p.vy>=0 && prevBottom<=pl.y && nowBottom>=pl.y){
+      p.y=pl.y-p.h;p.vy=0;p.onGround=true;return;
+    }
+    if(p.vy<0 && prevTop>=pl.y+pl.h && nowTop<=pl.y+pl.h){
+      p.y=pl.y+pl.h;p.vy=0;return;
+    }
+  }
+}
+
+/** Get the surface (platform or null for ground) an entity is standing on */
+function getSurface(e){
+  if(e.y+e.h >= FLOOR_Y) return null; // ground
+  for(const p of platforms){
+    if(e.x+e.w>p.x && e.x<p.x+p.w && Math.abs((e.y+e.h)-p.y)<2) return p;
+  }
+  return null;
+}
+
+function clamp(v,min,max){return Math.max(min,Math.min(max,v))}
+
+function getPlatformTier(surface){
+  if(!surface) return 0;
+  for(let tier=1;tier<PLATFORM_LAYERS.length;tier++){
+    if(PLATFORM_LAYERS[tier].includes(surface)) return tier;
+  }
+  return 0;
+}
+
+function getEntityTier(e){return getPlatformTier(getSurface(e))}
+
+function getTierFromY(y){
+  if(y < (LAYER_Y[2]+LAYER_Y[3])/2) return 3;
+  if(y < (LAYER_Y[1]+LAYER_Y[2])/2) return 2;
+  if(y < (LAYER_Y[0]+LAYER_Y[1])/2) return 1;
+  return 0;
+}
+
+function choosePlatformForTier(tier,targetX,fromX){
+  const layer=PLATFORM_LAYERS[tier];
+  if(!layer||!layer.length) return null;
+  let best=layer[0], bestScore=Infinity;
+  for(const p of layer){
+    const center=p.x+p.w/2;
+    const inside=targetX>=p.x&&targetX<=p.x+p.w ? -120 : 0;
+    const score=Math.abs(center-targetX)+Math.abs(center-fromX)*.35+inside;
+    if(score<bestScore){best=p;bestScore=score}
+  }
+  return best;
+}
+
+function getPlatformApproachX(e,p){
+  const cx=e.x+e.w/2;
+  const leftDist=Math.abs(cx-p.x);
+  const rightDist=Math.abs(cx-(p.x+p.w));
+  return leftDist<rightDist ? p.x-e.w-8 : p.x+p.w+8;
+}
+
+function getEnemyMoveTarget(e){
+  const enemyTier=getEntityTier(e);
+  const targetTier=getTierFromY(e.lastSeenY);
+  const surf=getSurface(e);
+  if(targetTier>enemyTier){
+    const nextPlatform=choosePlatformForTier(enemyTier+1,e.lastSeenX,e.x+e.w/2);
+    e.navPlatform=nextPlatform;
+    if(!nextPlatform) return e.lastSeenX;
+    if(e.onGround && e.y+e.h > nextPlatform.y+nextPlatform.h) return getPlatformApproachX(e,nextPlatform);
+    return clamp(e.lastSeenX,nextPlatform.x+18,nextPlatform.x+nextPlatform.w-18);
+  }
+  e.navPlatform=null;
+  if(targetTier<enemyTier && surf){
+    return e.lastSeenX<surf.x+surf.w/2 ? surf.x-e.w-14 : surf.x+surf.w+14;
+  }
+  if(surf) return clamp(e.lastSeenX,surf.x+10,surf.x+surf.w-10);
+  return e.lastSeenX;
+}
+
+function syncEnemyPatrolArea(e){
+  const surf=getSurface(e);
+  if(surf){
+    e.patrolLeft=surf.x;
+    e.patrolRight=surf.x+surf.w;
+    return;
+  }
+  if(e.x<e.patrolLeft-20 || e.x+e.w>e.patrolRight+20){
+    e.patrolLeft=clamp(e.x-90,0,W-e.w);
+    e.patrolRight=clamp(e.x+e.w+90,e.patrolLeft+e.w,W);
+  }
+}
+
+function assistEnemyClimb(e){
+  const p=e.navPlatform;
+  if(!p) return;
+  const overlaps=e.x+e.w>p.x+6 && e.x<p.x+p.w-6;
+  const closeToTop=e.y < p.y && e.y+e.h > p.y-36 && e.y+e.h < p.y+28;
+  if(overlaps && closeToTop && e.vy>=0){
+    e.y=p.y-e.h;
+    e.x=clamp(e.x,p.x+2,p.x+p.w-e.w-2);
+    e.vy=0;
+    e.onGround=true;
+    e.navPlatform=null;
+  }
+}
+
+/* ── PLAYER ───────────────────────────────────────────── */
+function createPlayer(){
+  return {x:40,y:FLOOR_Y-36,w:28,h:36,vx:0,vy:0,onGround:false,hp:100,maxHp:100,weaponState:1,shootCooldown:0,facingRight:true,hitFlash:0,wallSide:0,wallKickTimer:0,wallKickVel:0};
+}
+
+/* ── ENEMY FACTORY ────────────────────────────────────── */
+function createEnemy(x,y,patrolLeft,patrolRight,fov,attackRate,tier=0){
+  return {x,y:y,w:30,h:32,vx:0,vy:0,onGround:false,hp:100,maxHp:100,
+    aiMode:'patrol',patrolLeft,patrolRight,patrolDir:1,facingRight:true,
+    patrolSpeed:70,chaseSpeed:135,fov:fov||240,tier,
+    contactCooldown:0,attackCooldown:1.1,attackRate:attackRate||1.8,
+    jumpCooldown:0,chaseMemory:0,lastSeenX:x,lastSeenY:y,navPlatform:null,alertFovBoost:0,alerted:false};
+}
+
+/* ── GAME STATE ───────────────────────────────────────── */
+let player, enemies, lastTime=0, gameState='start', menuButtons=[];
+
+function randRange(min,max){return min+Math.random()*(max-min)}
+function randInt(min,max){return Math.floor(randRange(min,max+1))}
+function pick(arr){return arr[randInt(0,arr.length-1)]}
+
+function getRandomSurfaceForTier(tier){
+  if(tier===0){
+    const w=randRange(190,280);
+    const x=randRange(520,W-w-70);
+    return {x,y:FLOOR_Y,w,h:0,tier};
+  }
+  const p=pick(PLATFORM_LAYERS[tier]);
+  return {x:p.x,y:p.y,w:p.w,h:p.h,tier};
+}
+
+function createRandomEnemyForTier(tier){
+  const surface=getRandomSurfaceForTier(tier);
+  const fov=ENEMY_FOV;
+  const x=randRange(surface.x+10,surface.x+surface.w-40);
+  const y=surface.y-32;
+  const attackRate=randRange(1.65,2.15);
+  const enemy=createEnemy(x,y,surface.x,surface.x+surface.w,fov,attackRate,tier);
+  enemy.patrolDir=Math.random()<.5?-1:1;
+  enemy.facingRight=enemy.patrolDir>0;
+  return enemy;
+}
+
+function initEntities(){
+  player = createPlayer();
+  const requiredTiers=[0,1,2,3];
+  const extraTier=randInt(0,3);
+  enemies=[...requiredTiers,extraTier].map(createRandomEnemyForTier);
+}
+
+/* ── UPDATE ───────────────────────────────────────────── */
+function updatePlayer(dt){
+  const p=player;
+  const jumpPressed = Input.justPressed('ArrowUp')||Input.justPressed('KeyW');
+  p.hitFlash=Math.max(0,p.hitFlash-dt);
+  p.wallKickTimer=Math.max(0,p.wallKickTimer-dt);
+  p.vx=0;
+  if(p.wallKickTimer>0){
+    p.vx=p.wallKickVel;
+    p.facingRight=p.vx>=0;
+  }else{
+    if(Input.held('ArrowLeft')||Input.held('KeyA')){p.vx=-PLAYER_SPEED;p.facingRight=false}
+    if(Input.held('ArrowRight')||Input.held('KeyD')){p.vx=PLAYER_SPEED;p.facingRight=true}
+  }
+  const prevX=p.x;
+  p.x+=p.vx*dt;
+  resolvePlayerPlatformSides(p,prevX);
+  if(jumpPressed&&p.onGround){p.vy=JUMP_VEL;p.onGround=false}
+  else if(jumpPressed&&p.wallSide!==0){
+    p.vy=WALL_JUMP_Y;
+    p.wallKickVel=-p.wallSide*WALL_JUMP_X;
+    p.wallKickTimer=0.18;
+    p.vx=p.wallKickVel;
+    p.facingRight=p.vx>=0;
+  }
+  applyPlayerSolidPlatforms(p,dt);
+  if(p.x<0)p.x=0;if(p.x+p.w>W)p.x=W-p.w;
+  if(Input.justPressed('KeyE'))p.weaponState=p.weaponState===1?2:1;
+  p.shootCooldown-=dt;
+  if(Input.justPressed('Space')&&p.shootCooldown<=0){shoot(p);p.shootCooldown=p.weaponState===1?.3:.4}
+}
+
+function shoot(p){
+  const d=p.facingRight?1:-1;
+  if(p.weaponState===1){
+    ProjectilePool.acquire(p.x+(p.facingRight?p.w:-4),p.y+p.h/2-2,5,5,d*420,0,10,1,'#d7d9e8','player');
+  }else{
+    ProjectilePool.acquire(p.x+(p.facingRight?p.w:-10),p.y+p.h/2-5,12,12,d*620,0,25,2,'#4a9eff','player');
+  }
+}
+
+function enemyShoot(e){
+  const sx=e.x+e.w/2, sy=e.y+e.h/2;
+  const tx=player.x+player.w/2, ty=player.y+player.h/2;
+  const dx=tx-sx, dy=ty-sy;
+  const len=Math.hypot(dx,dy)||1;
+  const speed=330;
+  ProjectilePool.acquire(sx-5,sy-5,10,10,dx/len*speed,dy/len*speed,8,3,'#ff8b4a','enemy');
+}
+
+function updateProjectiles(dt){
+  ProjectilePool.forEach(p=>{
+    const ox=p.x, oy=p.y;
+    p.x+=p.vx*dt; p.y+=p.vy*dt;
+    if(p.x<-20||p.x>W+20||p.y<-20||p.y>H+20){ProjectilePool.release(p);return}
+    // Hit platforms from any side, including fast projectiles crossing a thin platform.
+    for(const pl of platforms){
+      const r=expandedPlatformRect(pl,Math.max(p.w,p.h)/2);
+      const swept=lineHitsRect(ox+p.w/2,oy+p.h/2,p.x+p.w/2,p.y+p.h/2,r.x,r.y,r.w,r.h);
+      if(aabb(p,pl)||swept){ProjectilePool.release(p);return}
+    }
+    if(p.owner==='enemy'){
+      if(aabb(p,player)){damagePlayer(p.damage);ProjectilePool.release(p)}
+      return;
+    }
+    for(let i=enemies.length-1;i>=0;i--){if(aabb(p,enemies[i])){DamageSystem.applyDamage(enemies[i],p,enemies);ProjectilePool.release(p);return}}
+  });
+}
+
+function updateEnemies(dt){
+  for(const e of enemies){
+    const prevX=e.x;
+    e.alertFovBoost=Math.max(0,e.alertFovBoost-85*dt);
+    e.fov=ENEMY_FOV+e.alertFovBoost;
+    const canSee = hasRadialLOS(e,player);
+    if(canSee){
+      e.chaseMemory=0.9;
+      e.lastSeenX=player.x+player.w/2;
+      e.lastSeenY=player.y+player.h/2;
+    }else{
+      e.chaseMemory=Math.max(0,e.chaseMemory-dt);
+    }
+    const pursuing = canSee || e.chaseMemory>0;
+    e.aiMode = pursuing ? 'chase' : 'patrol';
+    e.alerted=pursuing;
+    if(!pursuing){
+      e.navPlatform=null;
+      syncEnemyPatrolArea(e);
+    }
+    e.attackCooldown-=dt;
+    if(canSee && e.attackCooldown<=0){
+      enemyShoot(e);
+      e.attackCooldown=e.attackRate;
+    }
+    e.jumpCooldown=Math.max(0,e.jumpCooldown-dt);
+    const speedMult=e.alerted?ENEMY_ALERT_SPEED_MULT:1;
+    const jumpMult=e.alerted?ENEMY_ALERT_JUMP_MULT:1;
+
+    if(e.aiMode==='patrol'){
+      syncEnemyPatrolArea(e);
+      e.x+=e.patrolDir*e.patrolSpeed*speedMult*dt;
+      e.facingRight=e.patrolDir>0;
+      if(e.x<=e.patrolLeft){e.x=e.patrolLeft;e.patrolDir=1;e.facingRight=true}
+      if(e.x+e.w>=e.patrolRight){e.x=e.patrolRight-e.w;e.patrolDir=-1;e.facingRight=false}
+    }else{
+      // Chase across platforms: climb via edges, drop from ledges, then close in.
+      const moveTargetX=getEnemyMoveTarget(e);
+      const dir=moveTargetX>e.x+e.w/2?1:-1;
+      e.facingRight=dir>0;
+      const nextX=e.x+dir*e.chaseSpeed*speedMult*dt;
+      const closeToTarget=Math.abs(moveTargetX-(e.x+e.w/2))<5;
+      if(!closeToTarget) e.x=nextX;
+
+      const targetAbove=e.lastSeenY < e.y+e.h/2-24 || !!e.navPlatform;
+      const nearClimbEdge=e.navPlatform && Math.abs(moveTargetX-(e.x+e.w/2))<26;
+      const closeEnoughX=Math.abs(e.lastSeenX-(e.x+e.w/2))<e.fov;
+      if(e.onGround && targetAbove && (nearClimbEdge||closeEnoughX) && e.jumpCooldown<=0){
+        e.vy=(e.navPlatform?ENEMY_CLIMB_JUMP_VEL:ENEMY_JUMP_VEL)*jumpMult;
+        e.onGround=false;
+        e.jumpCooldown=e.alerted?0.72:1.0;
+      }
+    }
+
+    resolveEnemyPlatformSides(e,prevX);
+    applyEnemySolidPlatforms(e,dt);
+    assistEnemyClimb(e);
+    if(e.x<0)e.x=0;if(e.x+e.w>W)e.x=W-e.w;
+
+    // Contact damage
+    e.contactCooldown-=dt;
+    if(aabb(player,e)&&hasLOS(e,player)&&e.contactCooldown<=0){
+      damagePlayer(5);e.contactCooldown=0.6;
+      const kb=(player.x<e.x?-1:1)*180;player.x+=kb*dt*3;
+    }
+  }
+}
+
+/* ── RENDER ───────────────────────────────────────────── */
+function renderBackground(ctx){
+  const g=ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#0b0b1a');g.addColorStop(.7,'#12122a');g.addColorStop(1,'#1a1a3a');
+  ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+  ctx.strokeStyle='rgba(60,60,120,0.08)';ctx.lineWidth=1;
+  for(let x=0;x<W;x+=40){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke()}
+  for(let y=0;y<H;y+=40){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke()}
+}
+
+function renderFloor(ctx){
+  ctx.fillStyle='#1e1e3a';ctx.fillRect(0,FLOOR_Y,W,H-FLOOR_Y);
+  ctx.fillStyle='#3a3a6a';ctx.fillRect(0,FLOOR_Y,W,2);
+}
+
+function renderPlatforms(ctx){
+  for(const p of platforms){
+    ctx.fillStyle='#252548';ctx.fillRect(p.x,p.y,p.w,p.h);
+    ctx.fillStyle='#4a4a7a';ctx.fillRect(p.x,p.y,p.w,2);
+    // subtle side edges
+    ctx.fillStyle='rgba(80,80,140,0.15)';
+    ctx.fillRect(p.x,p.y,2,p.h);ctx.fillRect(p.x+p.w-2,p.y,2,p.h);
+  }
+}
+
+function renderPlayer(ctx){
+  const p=player;
+  const isSpecial = p.weaponState===2;
+  if(p.hitFlash>0){
+    const pulse=p.hitFlash/0.35;
+    ctx.save();
+    ctx.shadowColor='#ff4d5e';ctx.shadowBlur=26;
+    ctx.strokeStyle=`rgba(255,90,105,${0.45+0.35*pulse})`;
+    ctx.lineWidth=3;
+    ctx.strokeRect(p.x-5,p.y-5,p.w+10,p.h+10);
+    ctx.restore();
+  }
+
+  // Weapon-dependent glow
+  ctx.shadowColor = p.hitFlash>0 ? '#ff4d5e' : isSpecial ? '#4a9eff' : '#33ff66';
+  ctx.shadowBlur = p.hitFlash>0 ? 24 : isSpecial ? 18 : 14;
+  ctx.fillStyle = p.hitFlash>0 ? '#ff5b68' : isSpecial ? '#22aa55' : '#22cc55';
+  ctx.fillRect(p.x,p.y,p.w,p.h);
+  ctx.shadowBlur=0;
+
+  // Special weapon: blue border outline
+  if(isSpecial){
+    ctx.strokeStyle='#4a9eff';ctx.lineWidth=2;ctx.strokeRect(p.x-1,p.y-1,p.w+2,p.h+2);
+    // pulsing blue orb above player
+    const pulse = 0.6 + 0.4*Math.sin(Date.now()*0.006);
+    ctx.globalAlpha=pulse;ctx.fillStyle='#4a9eff';
+    ctx.beginPath();ctx.arc(p.x+p.w/2, p.y-8, 4, 0, Math.PI*2);ctx.fill();
+    ctx.globalAlpha=1;
+  }
+
+  // Inner highlight
+  ctx.fillStyle='rgba(255,255,255,0.12)';ctx.fillRect(p.x+2,p.y+2,p.w-4,6);
+
+  // Direction indicator
+  ctx.fillStyle=isSpecial?'#70bbff':'#88ffaa';
+  ctx.beginPath();
+  if(p.facingRight){ctx.moveTo(p.x+p.w,p.y+p.h/2);ctx.lineTo(p.x+p.w-6,p.y+p.h/2-4);ctx.lineTo(p.x+p.w-6,p.y+p.h/2+4)}
+  else{ctx.moveTo(p.x,p.y+p.h/2);ctx.lineTo(p.x+6,p.y+p.h/2-4);ctx.lineTo(p.x+6,p.y+p.h/2+4)}
+  ctx.fill();
+}
+
+function renderEnemyFOV(ctx){
+  for(const e of enemies){
+    const cx=e.x+e.w/2;
+    const cy=e.y+e.h/2;
+    const alerted=e.aiMode==='chase';
+    const near=alerted?'rgba(255,82,82,0.075)':'rgba(255,190,86,0.055)';
+    const far=alerted?'rgba(255,82,82,0.006)':'rgba(255,190,86,0.004)';
+    const edge=alerted?'rgba(255,105,105,0.24)':'rgba(255,204,102,0.18)';
+
+    ctx.save();
+    const g=ctx.createRadialGradient(cx,cy,8,cx,cy,e.fov);
+    g.addColorStop(0,near);g.addColorStop(1,far);
+    ctx.fillStyle=g;
+    ctx.strokeStyle=edge;ctx.lineWidth=1;
+    ctx.beginPath();ctx.arc(cx,cy,e.fov,0,Math.PI*2);ctx.fill();ctx.stroke();
+    if(e.alertFovBoost>0){
+      ctx.strokeStyle=`rgba(255,130,100,${Math.min(.28,e.alertFovBoost/650)})`;
+      ctx.lineWidth=2;
+      ctx.beginPath();ctx.arc(cx,cy,e.fov+4,0,Math.PI*2);ctx.stroke();
+    }
+    ctx.fillStyle=alerted?'rgba(255,110,110,0.55)':'rgba(255,214,120,0.45)';
+    ctx.beginPath();ctx.arc(cx,e.y-8,3,0,Math.PI*2);ctx.fill();
+    ctx.restore();
+  }
+}
+
+function renderEnemies(ctx){
+  for(const e of enemies){
+    const chasing=e.aiMode==='chase';
+    ctx.shadowColor=chasing?'#ff4444':'#cc3333';
+    ctx.shadowBlur=chasing?18:8;
+    ctx.fillStyle=chasing?'#ff3b3b':'#cc2222';
+    ctx.fillRect(e.x,e.y,e.w,e.h);ctx.shadowBlur=0;
+    ctx.fillStyle='rgba(255,255,255,0.10)';ctx.fillRect(e.x+2,e.y+2,e.w-4,5);
+    // HP bar
+    const bw=e.w+6,bx=e.x-3,by=e.y-10;
+    ctx.fillStyle='rgba(0,0,0,0.5)';ctx.fillRect(bx,by,bw,4);
+    const r=Math.max(0,e.hp/e.maxHp);
+    ctx.fillStyle=r>.5?'#44dd66':r>.25?'#ddaa22':'#dd3333';
+    ctx.fillRect(bx,by,bw*r,4);
+  }
+}
+
+function renderProjectiles(ctx){
+  ProjectilePool.forEach(p=>{
+    ctx.save();
+    if(p.owner==='enemy'){ctx.shadowColor='#ff8b4a';ctx.shadowBlur=14}
+    else if(p.type===2){ctx.shadowColor='#4a9eff';ctx.shadowBlur=12}
+    ctx.fillStyle=p.color;ctx.beginPath();
+    ctx.arc(p.x+p.w/2,p.y+p.h/2,p.w/2,0,Math.PI*2);ctx.fill();
+    if(p.owner==='enemy'){
+      ctx.strokeStyle='rgba(255,235,200,0.8)';ctx.lineWidth=1;ctx.stroke();
+    }
+    ctx.restore();
+  });
+}
+
+function renderHUD(ctx){
+  const p=player;
+  const wl=p.weaponState===1?'Unarmed':'Special Item';
+  const wc=p.weaponState===1?'#999':'#4a9eff';
+  const hpRatio=Math.max(0,p.hp/p.maxHp);
+  ctx.save();
+  ctx.fillStyle='rgba(7,8,18,0.78)';ctx.fillRect(14,12,320,104);
+  ctx.strokeStyle='rgba(118,136,205,0.35)';ctx.lineWidth=1;ctx.strokeRect(14.5,12.5,319,103);
+  ctx.fillStyle='rgba(255,255,255,0.05)';ctx.fillRect(24,47,210,16);
+  ctx.fillStyle=hpRatio>.5?'#44dd66':hpRatio>.25?'#e0ad36':'#e44d5b';
+  ctx.fillRect(24,47,210*hpRatio,16);
+  ctx.strokeStyle='rgba(255,255,255,0.12)';ctx.strokeRect(24.5,47.5,209,15);
+  ctx.font='bold 15px Segoe UI,Consolas,monospace';ctx.textAlign='left';
+  ctx.fillStyle='#e8ecff';ctx.fillText('PLAYER',24,34);
+  ctx.font='12px Consolas,monospace';ctx.fillStyle='#aab2d8';ctx.fillText(`${Math.max(0,p.hp)} / ${p.maxHp}`,245,60);
+  ctx.fillStyle='#8992bd';ctx.fillText('WEAPON',24,88);
+  ctx.fillStyle=wc;ctx.fillText(wl.toUpperCase(),88,88);
+  if(p.weaponState===2){ctx.fillStyle='#4a9eff';ctx.beginPath();ctx.arc(303,84,7,0,Math.PI*2);ctx.fill()}
+  else{ctx.fillStyle='#777b95';ctx.fillRect(297,78,12,12)}
+  let ce=null,cd=Infinity;
+  for(const e of enemies){const d=Math.abs(e.x-p.x)+Math.abs(e.y-p.y);if(d<cd){cd=d;ce=e}}
+  ctx.fillStyle='rgba(7,8,18,0.72)';ctx.fillRect(W-254,12,240,86);
+  ctx.strokeStyle='rgba(118,136,205,0.3)';ctx.strokeRect(W-253.5,12.5,239,85);
+  ctx.font='bold 13px Segoe UI,Consolas,monospace';ctx.fillStyle='#e8ecff';ctx.fillText('THREAT',W-242,35);
+  ctx.font='12px Consolas,monospace';ctx.fillStyle='#aab2d8';ctx.fillText(`Enemies alive: ${enemies.length}`,W-242,58);
+  if(ce){
+    const r=Math.max(0,ce.hp/ce.maxHp);
+    ctx.fillStyle='rgba(255,255,255,0.05)';ctx.fillRect(W-242,70,150,10);
+    ctx.fillStyle=r>.5?'#ff6666':r>.25?'#e0ad36':'#e44d5b';ctx.fillRect(W-242,70,150*r,10);
+    ctx.fillStyle='#aab2d8';ctx.fillText(`${Math.max(0,ce.hp)} HP`,W-82,80);
+  }
+  ctx.restore();
+}
+
+function renderDamageOverlay(ctx){
+  if(player.hitFlash<=0) return;
+  const a=player.hitFlash/0.35;
+  ctx.save();
+  ctx.fillStyle=`rgba(255,38,64,${0.16*a})`;ctx.fillRect(0,0,W,H);
+  ctx.strokeStyle=`rgba(255,72,92,${0.55*a})`;ctx.lineWidth=10;ctx.strokeRect(5,5,W-10,H-10);
+  ctx.restore();
+}
+
+function drawMenuButton(ctx,x,y,w,h,label,primary=false){
+  ctx.fillStyle=primary?'rgba(74,158,255,0.92)':'rgba(16,19,39,0.92)';
+  ctx.fillRect(x,y,w,h);
+  ctx.strokeStyle=primary?'rgba(210,232,255,0.75)':'rgba(130,146,205,0.45)';
+  ctx.lineWidth=1.5;ctx.strokeRect(x+.5,y+.5,w-1,h-1);
+  ctx.fillStyle=primary?'#06111f':'#e8ecff';
+  ctx.font='bold 15px Segoe UI,Consolas,monospace';
+  ctx.textAlign='center';ctx.textBaseline='middle';
+  ctx.fillText(label,x+w/2,y+h/2);
+}
+
+function renderMenuOverlay(ctx,title,subtitle,buttons){
+  menuButtons=buttons;
+  ctx.save();
+  ctx.fillStyle='rgba(3,5,14,0.72)';ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='rgba(10,13,29,0.88)';ctx.fillRect(W/2-210,H/2-150,420,300);
+  ctx.strokeStyle='rgba(118,136,205,0.38)';ctx.lineWidth=1;ctx.strokeRect(W/2-209.5,H/2-149.5,419,299);
+  ctx.textAlign='center';
+  ctx.fillStyle='#eef3ff';ctx.font='bold 34px Segoe UI,Consolas,monospace';
+  ctx.fillText(title,W/2,H/2-92);
+  ctx.fillStyle='#9ea9d4';ctx.font='14px Segoe UI,Consolas,monospace';
+  ctx.fillText(subtitle,W/2,H/2-58);
+  for(let i=0;i<buttons.length;i++){
+    const b=buttons[i];
+    drawMenuButton(ctx,b.x,b.y,b.w,b.h,b.label,i===0);
+  }
+  ctx.fillStyle='#70799e';ctx.font='12px Consolas,monospace';
+  ctx.fillText('Enter / Space: continue   P / Esc: pause   R: restart',W/2,H/2+126);
+  ctx.restore();
+}
+
+function renderGameOver(ctx){
+  ctx.fillStyle='rgba(0,0,0,0.6)';ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='#ff4444';ctx.font='bold 36px Consolas,monospace';ctx.textAlign='center';
+  ctx.fillText('GAME OVER',W/2,H/2-20);
+  ctx.fillStyle='#888';ctx.font='16px Consolas,monospace';ctx.fillText('Press  R  to restart',W/2,H/2+20);
+}
+
+function renderVictory(ctx){
+  ctx.fillStyle='rgba(0,0,0,0.5)';ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='#44dd66';ctx.font='bold 32px Consolas,monospace';ctx.textAlign='center';
+  ctx.fillText('ALL ENEMIES DEFEATED',W/2,H/2-20);
+  ctx.fillStyle='#888';ctx.font='16px Consolas,monospace';ctx.fillText('Press  R  to restart',W/2,H/2+20);
+}
+
+/* ── RESTART ──────────────────────────────────────────── */
+function restart(nextState='running'){initEntities();ProjectilePool.init(PROJ_POOL_SIZE);DamageSystem._ft.length=0;gameState=nextState}
+
+function renderScene(){
+  CTX.clearRect(0,0,W,H);
+  renderBackground(CTX);renderFloor(CTX);renderPlatforms(CTX);
+  renderEnemyFOV(CTX);
+  renderPlayer(CTX);renderEnemies(CTX);renderProjectiles(CTX);
+  DamageSystem.render(CTX);renderDamageOverlay(CTX);renderHUD(CTX);
+}
+
+function activateMenuButton(action){
+  if(action==='start') gameState='running';
+  if(action==='continue') gameState='running';
+  if(action==='restart') restart('running');
+}
+
+function handleCanvasClick(e){
+  if(gameState==='running') return;
+  const rect=CANVAS.getBoundingClientRect();
+  const x=(e.clientX-rect.left)*W/rect.width;
+  const y=(e.clientY-rect.top)*H/rect.height;
+  for(const b of menuButtons){
+    if(x>=b.x&&x<=b.x+b.w&&y>=b.y&&y<=b.y+b.h){
+      activateMenuButton(b.action);
+      return;
+    }
+  }
+}
+
+/* ── GAME LOOP ────────────────────────────────────────── */
+function gameLoop(ts){
+  const dt=Math.min((ts-lastTime)/1000,0.05);lastTime=ts;
+  const over=player.hp<=0, win=enemies.length===0;
+  if(gameState==='start'){
+    if(Input.justPressed('Enter')||Input.justPressed('Space')) gameState='running';
+    renderScene();
+    renderMenuOverlay(CTX,'PROTOTYPE 5 & 6','Defeat every enemy in the arena.',[
+      {x:W/2-90,y:H/2-22,w:180,h:42,label:'START',action:'start'},
+      {x:W/2-90,y:H/2+32,w:180,h:42,label:'RESTART',action:'restart'},
+    ]);
+    Input.flush();requestAnimationFrame(gameLoop);return;
+  }
+  if(gameState==='paused'){
+    if(Input.justPressed('KeyP')||Input.justPressed('Escape')||Input.justPressed('Enter')||Input.justPressed('Space')) gameState='running';
+    if(Input.justPressed('KeyR')) restart('running');
+    renderScene();
+    renderMenuOverlay(CTX,'PAUSED','Take a breath, then continue the fight.',[
+      {x:W/2-90,y:H/2-22,w:180,h:42,label:'CONTINUE',action:'continue'},
+      {x:W/2-90,y:H/2+32,w:180,h:42,label:'RESTART',action:'restart'},
+    ]);
+    Input.flush();requestAnimationFrame(gameLoop);return;
+  }
+  if(Input.justPressed('KeyP')||Input.justPressed('Escape')) gameState='paused';
+  if(!over&&!win&&gameState==='running'){updatePlayer(dt);updateProjectiles(dt);updateEnemies(dt);DamageSystem.update(dt)}
+  else{if(Input.justPressed('KeyR'))restart('running')}
+  renderScene();
+  if(over)renderGameOver(CTX);if(win)renderVictory(CTX);
+  Input.flush();requestAnimationFrame(gameLoop);
+}
+
+/* ── BOOT ─────────────────────────────────────────────── */
+Input.init();CANVAS.addEventListener('click',handleCanvasClick);ProjectilePool.init(PROJ_POOL_SIZE);initEntities();
+requestAnimationFrame(ts=>{lastTime=ts;gameLoop(ts)});
+</script>
+</body>
+</html>
